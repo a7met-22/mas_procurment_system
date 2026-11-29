@@ -142,6 +142,8 @@ class ProcessedIdempotencyRecordModel(Base):
         CheckConstraint("schema_version >= 1", name="chk_idempotency_schema_ver"),
         Index("idx_idempotency_order_id", "order_id"),
         Index("idx_idempotency_created_at", "created_at"),
+        CheckConstraint("idempotency_key ~ '^[0-9a-f]{64}$'", name="chk_idempotency_key_sha256"),
+        CheckConstraint("payload_hash ~ '^[0-9a-f]{64}$'", name="chk_idempotency_hash_sha256"),
     )
 
 
@@ -178,6 +180,7 @@ class OutboxEventModel(Base):
     )
     locked_by: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     locked_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_token: Mapped[Optional[UUID]] = mapped_column(PG_UUID(as_uuid=True), nullable=True)
     processed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -203,4 +206,6 @@ class OutboxEventModel(Base):
             name="chk_outbox_status",
         ),
         CheckConstraint("attempt_count >= 0", name="chk_outbox_attempt_non_negative"),
+        
+
     )

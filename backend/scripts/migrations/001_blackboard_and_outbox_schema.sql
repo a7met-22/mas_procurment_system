@@ -62,7 +62,10 @@ CREATE TABLE IF NOT EXISTS processed_idempotency_records (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 
     CONSTRAINT chk_idempotency_op_type CHECK (operation_type IN ('ORDER_UPDATE', 'AGENT_SLOT_COMMIT')),
-    CONSTRAINT chk_idempotency_schema_ver CHECK (schema_version >= 1)
+    CONSTRAINT chk_idempotency_schema_ver CHECK (schema_version >= 1),
+    CONSTRAINT chk_idempotency_key_sha256 CHECK (idempotency_key ~ '^[0-9a-f]{64}$'),
+    CONSTRAINT chk_idempotency_hash_sha256 CHECK (payload_hash ~ '^[0-9a-f]{64}$')
+
 );
 
 CREATE INDEX IF NOT EXISTS idx_idempotency_order_id ON processed_idempotency_records (order_id);

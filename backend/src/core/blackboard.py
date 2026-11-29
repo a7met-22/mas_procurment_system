@@ -2,9 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
-import math
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -24,6 +22,11 @@ from redis.exceptions import LockError, RedisError
 
 from src.config.settings import get_settings
 from src.core.logger import get_logger
+from src.core.serialization import (
+    CanonicalSerializationError,
+    canonical_json_dumps,
+    compute_canonical_hash,
+)
 
 
 logger = get_logger("blackboard")
@@ -92,6 +95,7 @@ class BlackboardProjectionError(BlackboardError):
 class OrderUpdateTxResult:
     order_id: str
     new_order_revision: int
+    aggregate_sequence: int
     outbox_event_id: str
     replayed: bool = False
 
@@ -103,6 +107,7 @@ class AgentSlotTxResult:
     slot_name: str
     new_slot_revision: int
     at_order_revision: int
+    aggregate_sequence: int
     outbox_event_id: str
     replayed: bool = False
 
@@ -159,6 +164,7 @@ class BlackboardRepositoryProtocol(Protocol):
         self,
         order_id: str,
         order_updates: Dict[str, Any],
+        orchestrator_meta_updates: Dict[str, Any],
         idempotency_key: str,
         payload_hash: str,
     ) -> OrderUpdateTxResult:
@@ -576,28 +582,24 @@ class BlackboardManager:
     @staticmethod
     def _serialize_payload(payload: Any) -> str:
         try:
-            return json.dumps(
-                payload,
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-                allow_nan=False,
-            )
-        except (TypeError, ValueError) as exc:
+            return canonical_json_dumps(payload)
+        except CanonicalSerializationError as exc:
             raise BlackboardSerializationError(
-                "Payload must contain JSON-compatible values only."
+                str(exc)
             ) from exc
 
     @classmethod
     def compute_payload_hash(cls, payload: Any) -> str:
-        serialized = cls._serialize_payload(payload)
+        try:
+            return compute_canonical_hash(payload)
+        except CanonicalSerializationError as exc:
+            raise BlackboardSerializationError(
+                str(exc)
+            ) from exc
 
-        return hashlib.sha256(
-            serialized.encode("utf-8")
-        ).hexdigest()
-
-    @staticmethod
+    @classmethod
     def _build_idempotency_key(
+        cls,
         order_id: str,
         workflow_run_id: str,
         step_id: str,
@@ -608,15 +610,7 @@ class BlackboardManager:
             "step_id": step_id,
         }
 
-        canonical = json.dumps(
-            values,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-
-        return hashlib.sha256(
-            canonical.encode("utf-8")
-        ).hexdigest()
+        return cls.compute_payload_hash(values)
 
     def _validate_slot_payload(
         self,
@@ -856,7 +850,10 @@ class BlackboardManager:
                         "Snapshot contains an invalid slot revision."
                     )
 
-                if item.produced_at_order_revision > snapshot.order_revision:
+                if (
+                    item.produced_at_order_revision
+                    > snapshot.order_revision
+                ):
                     raise BlackboardError(
                         "Snapshot contains a slot from a future order revision."
                     )
@@ -954,13 +951,8 @@ class BlackboardManager:
                 "workflow_run_id and step_id are required."
             )
 
-        order_updates_json = self._serialize_payload(
-            order_updates
-        )
-
-        meta_json = self._serialize_payload(
-            orchestrator_meta_updates
-        )
+        self._serialize_payload(order_updates)
+        self._serialize_payload(orchestrator_meta_updates)
 
         idempotency_key = self._build_idempotency_key(
             order_id,
@@ -968,15 +960,20 @@ class BlackboardManager:
             step_id,
         )
 
-        payload_hash = hashlib.sha256(
-            order_updates_json.encode("utf-8")
-        ).hexdigest()
+        # Both persisted update components must participate in idempotency.
+        payload_hash = self.compute_payload_hash(
+            {
+                "order_updates": order_updates,
+                "orchestrator_meta_updates": orchestrator_meta_updates,
+            }
+        )
 
         async with self._order_lock(order_id):
             tx_result = await self._run_db_operation(
                 self._repo.commit_order_update_tx(
                     order_id=order_id,
                     order_updates=order_updates,
+                    orchestrator_meta_updates=orchestrator_meta_updates,
                     idempotency_key=idempotency_key,
                     payload_hash=payload_hash,
                 )
@@ -1040,8 +1037,12 @@ class BlackboardManager:
                 "workflow_run_id and step_id are required."
             )
 
-        if expected_order_revision < 0:
-            raise ValueError("Invalid expected_order_revision")
+        if (
+            isinstance(expected_order_revision, bool)
+            or not isinstance(expected_order_revision, int)
+            or expected_order_revision < 1
+        ):
+            raise ValueError("expected_order_revision must be a positive integer >= 1")
 
         allowed_slots = ALLOWED_AGENT_SLOTS.get(
             board_type,
@@ -1088,7 +1089,11 @@ class BlackboardManager:
                 )
             )
 
-            if tx_result.at_order_revision != expected_order_revision:
+            if (
+                not tx_result.replayed
+                and tx_result.at_order_revision
+                != expected_order_revision
+            ):
                 raise BlackboardError(
                     "Repository returned an unexpected order revision."
                 )
@@ -1151,8 +1156,8 @@ class BlackboardManager:
         """
         Delete Redis projection keys.
 
-        This is a low-level lifecycle primitive.
-        Authorization and retention decisions belong to LifecycleMonitor.
+        This is a low-level lifecycle primitive. Authorization and retention
+        decisions belong to LifecycleMonitor.
         """
 
         keys = [
