@@ -1,9 +1,5 @@
 
 
-
-
-
-
 """Read-only repository for ORDER_WORKFLOW source events."""
 
 from __future__ import annotations
