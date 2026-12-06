@@ -162,7 +162,7 @@ class TopologyMigrationManager:
 
         target_shard = self._router.calculate_shard(
             order_id,
-            target.shard_count,
+            shard_count=target.shard_count,
             hash_algorithm=target.hash_algorithm,
             hash_version=target.hash_version,
         )
