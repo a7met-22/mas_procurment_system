@@ -90,7 +90,7 @@ class EventRouter:
             raise ValueError("shard_index is outside the topology")
 
         return (
-            f"{stream_prefix}:v{topology_version}:shard:{shard_index}"
+            f"{stream_prefix}:v{topology_version}:{{shard:{shard_index}}}"
         )
 
     async def resolve_order_route(

@@ -148,6 +148,23 @@ class EventOrderRouteModel(Base):
         server_default=text("NOW()"),
     )
 
+    ## Bridge state for the Existing Outbox Bridge. لحالات فشل نقل الحدث من النظام القديم للجديد , علشان ما يعطل او يعمل امتلاء الاستعلام بالطلبات العالقة
+    bridge_attempt_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        server_default=text("0"),
+    )
+    bridge_available_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("NOW()"),
+    )
+    bridge_last_error: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+
+
     __table_args__ = (
         CheckConstraint(
             "shard_index >= 0",
@@ -207,6 +224,17 @@ class EventOrderRouteModel(Base):
             "migration_id",
             postgresql_where=text("migration_state = 'MIGRATING'"),
         ),
+        ## Bridge state constraints and index for failure recovery in migration 006_outbox_bridge_index.sql
+        CheckConstraint(
+            "bridge_attempt_count >= 0",
+            name="ck_event_routes_bridge_attempts",
+        ),
+        Index(
+            "idx_event_order_routes_bridge_ready",
+            "bridge_available_at",
+            postgresql_where=text("bridge_attempt_count < 5"),
+        ),
+
     )
 
 

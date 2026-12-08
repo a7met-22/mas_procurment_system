@@ -68,6 +68,40 @@ class EventBusSettings(BaseSettings):
         ge=1,
         le=10000,
     )
+     # Worker concurrency
+    publisher_workers: int = Field(
+        default=2,
+        ge=1,
+    )
+    consumer_workers: int = Field(
+        default=4,
+        ge=1,
+    )
+    recovery_workers: int = Field(
+        default=1,
+        ge=1,
+    )
+    bridge_workers: int = Field(
+        default=1,
+        ge=1,
+    )
+
+    # Bridge
+    bridge_batch_size: int = Field(
+        default=50,
+        ge=1,
+        le=1000,
+    )
+    bridge_max_events_per_order: int = Field(
+        default=100,
+        ge=1,
+        le=1000,
+    )
+    bridge_poll_interval_seconds: float = Field(
+        default=0.5,
+        gt=0,
+        le=3600,
+    )
 
 
 @lru_cache(maxsize=1)

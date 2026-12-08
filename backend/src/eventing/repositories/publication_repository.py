@@ -30,6 +30,8 @@ class PublicationRepository:
         event_id: UUID,
         topology_version: int,
         routing_revision: int = 1,
+        order_id: str | None = None,
+        aggregate_sequence: int | None = None,
     ) -> EventPublicationModel:
         """Create a publication record idempotently."""
 
@@ -48,6 +50,8 @@ class PublicationRepository:
                 topology_version=topology_version,
                 routing_revision=routing_revision,
                 status="PENDING",
+                order_id=order_id,
+                aggregate_sequence=aggregate_sequence,
             )
             .on_conflict_do_nothing(
                 index_elements=[
@@ -83,6 +87,8 @@ class PublicationRepository:
 
         if (
             existing.event_id != event_id
+            or existing.order_id != order_id
+            or existing.aggregate_sequence != aggregate_sequence
             or existing.topology_version != topology_version
             or existing.routing_revision != routing_revision
         ):
