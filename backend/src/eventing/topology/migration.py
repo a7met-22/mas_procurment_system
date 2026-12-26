@@ -42,6 +42,43 @@ class TopologyMigrationManager:
         self._repository = repository or TopologyRepository()
         self._router = router or EventRouter(self._repository)
 
+    
+    async def resolve_order_event_destination(
+        self,
+        session: AsyncSession,
+        *,
+        order_id: str,
+        aggregate_sequence: int,
+    ):
+        """Resolve whether an order event can be published during migration."""
+
+        if not order_id or not order_id.strip() or len(order_id) > 128:
+            raise ValueError("Invalid order_id")
+
+        if (
+            not isinstance(aggregate_sequence, int)
+            or isinstance(aggregate_sequence, bool)
+            or aggregate_sequence < 1
+        ):
+            raise ValueError("aggregate_sequence must be positive")
+
+        route = await self._router.resolve_order_route(
+            session,
+            order_id,
+        )
+
+        if route.migration_state == "MIGRATING":
+            barrier = route.migration_barrier_sequence
+
+            if barrier is None:
+                raise RuntimeError("Migration barrier is missing")
+
+            if aggregate_sequence > barrier:
+                return None
+
+        return route
+    
+
     async def create_migration(
         self,
         session: AsyncSession,

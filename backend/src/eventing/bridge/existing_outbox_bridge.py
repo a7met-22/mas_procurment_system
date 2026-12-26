@@ -35,6 +35,7 @@ from src.eventing.repositories.publication_repository import (
     PublicationRepository,
 )
 from src.eventing.repositories.topology_repository import TopologyRepository
+from src.eventing.topology.migration import TopologyMigrationManager
 from src.eventing.topology.router import EventRouter
 
 
@@ -48,7 +49,7 @@ class OrderBridgeOutcome:
 
 
 class ExistingOutboxBridge:
-    """Bridges ORDER_WORKFLOW events from outbox_events into event_publications."""
+    """Register ORDER_WORKFLOW events for Event Bus publication."""
 
     def __init__(
         self,
@@ -57,13 +58,20 @@ class ExistingOutboxBridge:
         topology_repo: TopologyRepository | None = None,
         publication_repo: PublicationRepository | None = None,
         router: EventRouter | None = None,
+        migration_manager: TopologyMigrationManager | None = None,
         settings: EventBusSettings | None = None,
     ) -> None:
         self._settings = settings or get_event_settings()
-        self._existing_repo = existing_outbox_repo or ExistingOutboxRepository()
+        self._existing_repo = (
+            existing_outbox_repo or ExistingOutboxRepository()
+        )
         self._topology_repo = topology_repo or TopologyRepository()
         self._publication_repo = publication_repo or PublicationRepository()
         self._router = router or EventRouter(self._topology_repo)
+        self._migration_manager = migration_manager or TopologyMigrationManager(
+            repository=self._topology_repo,
+            router=self._router,
+        )
 
     async def find_candidate_orders(
         self,
@@ -71,12 +79,17 @@ class ExistingOutboxBridge:
         *,
         limit: int | None = None,
     ) -> list[str]:
-        """Find order_ids with unbridged events eligible for bridging."""
+        """Find orders with unregistered events eligible for bridging."""
 
         effective_limit = (
             limit if limit is not None else self._settings.bridge_batch_size
         )
-        if not 1 <= effective_limit <= 10000:
+
+        if (
+            not isinstance(effective_limit, int)
+            or isinstance(effective_limit, bool)
+            or not 1 <= effective_limit <= 10000
+        ):
             raise ValueError("limit must be between 1 and 10000")
 
         now = func.now()
@@ -85,7 +98,8 @@ class ExistingOutboxBridge:
             select(EventPublicationModel.publication_id)
             .where(
                 EventPublicationModel.source_type == "EXISTING_OUTBOX",
-                EventPublicationModel.source_event_id == OutboxEventModel.event_id,
+                EventPublicationModel.source_event_id
+                == OutboxEventModel.event_id,
             )
             .exists()
         )
@@ -93,7 +107,8 @@ class ExistingOutboxBridge:
         route_eligible = or_(
             EventOrderRouteModel.order_id.is_(None),
             and_(
-                EventOrderRouteModel.bridge_attempt_count < self._settings.max_attempts,
+                EventOrderRouteModel.bridge_attempt_count
+                < self._settings.max_attempts,
                 EventOrderRouteModel.bridge_available_at <= now,
             ),
         )
@@ -120,10 +135,13 @@ class ExistingOutboxBridge:
         session: AsyncSession,
         order_id: str,
     ) -> int:
-        """Return the highest aggregate_sequence registered in event_publications."""
+        """Return the highest registered sequence for an order."""
 
         stmt = select(
-            func.coalesce(func.max(EventPublicationModel.aggregate_sequence), 0)
+            func.coalesce(
+                func.max(EventPublicationModel.aggregate_sequence),
+                0,
+            )
         ).where(
             EventPublicationModel.source_type == "EXISTING_OUTBOX",
             EventPublicationModel.order_id == order_id,
@@ -139,18 +157,32 @@ class ExistingOutboxBridge:
         order_id: str,
         max_events_per_order: int | None = None,
     ) -> OrderBridgeOutcome:
-        """Atomically bridge contiguous events for one order within caller's TX."""
+        """Register contiguous order events within the caller's transaction."""
 
-        if not order_id or not order_id.strip() or len(order_id) > 128:
+        if (
+            not isinstance(order_id, str)
+            or not order_id
+            or not order_id.strip()
+            or len(order_id) > 128
+        ):
             raise ValueError("Invalid order_id")
 
         effective_max = (
-             max_events_per_order
-             if max_events_per_order is not None
-             else self._settings.bridge_max_events_per_order
+            max_events_per_order
+            if max_events_per_order is not None
+            else self._settings.bridge_max_events_per_order
         )
 
+        if (
+            not isinstance(effective_max, int)
+            or isinstance(effective_max, bool)
+            or not 1 <= effective_max <= 1000
+        ):
+            raise ValueError(
+                "max_events_per_order must be between 1 and 1000"
+            )
 
+        # Serialize bridge registration for this order.
         route = await self._topology_repo.get_order_route(
             session,
             order_id,
@@ -171,7 +203,11 @@ class ExistingOutboxBridge:
         if route.bridge_attempt_count >= self._settings.max_attempts:
             return OrderBridgeOutcome(order_id, 0, False)
 
-        current_seq = await self._get_last_bridged_sequence(session, order_id)
+        current_seq = await self._get_last_bridged_sequence(
+            session,
+            order_id,
+        )
+
         bridged_count = 0
 
         for _ in range(effective_max):
@@ -184,17 +220,24 @@ class ExistingOutboxBridge:
             if next_event is None:
                 break
 
-            destination = await self._router.resolve_event_destination(
-                session,
-                order_id=order_id,
-                aggregate_sequence=next_event.aggregate_sequence,
+            destination = (
+                await self._migration_manager.resolve_order_event_destination(
+                    session,
+                    order_id=order_id,
+                    aggregate_sequence=next_event.aggregate_sequence,
+                )
             )
 
             if destination is None:
                 route.bridge_attempt_count = 0
                 route.bridge_last_error = None
                 await session.flush()
-                return OrderBridgeOutcome(order_id, bridged_count, True)
+
+                return OrderBridgeOutcome(
+                    order_id,
+                    bridged_count,
+                    True,
+                )
 
             await self._publication_repo.create_or_get(
                 session,
@@ -225,16 +268,31 @@ class ExistingOutboxBridge:
         error: str,
         backoff_seconds: float,
     ) -> None:
-        """Increment failure attempts and schedule retry delay in DB."""
+        """Persist a retry delay after a bridge failure."""
+
+        if (
+            not isinstance(backoff_seconds, (int, float))
+            or isinstance(backoff_seconds, bool)
+            or backoff_seconds < 0
+        ):
+            raise ValueError("backoff_seconds must be non-negative")
+
+        if not isinstance(error, str):
+            raise ValueError("error must be a string")
 
         stmt = (
             update(EventOrderRouteModel)
             .where(EventOrderRouteModel.order_id == order_id)
             .values(
-                bridge_attempt_count=EventOrderRouteModel.bridge_attempt_count + 1,
-                bridge_available_at=func.now() + timedelta(seconds=backoff_seconds),
+                bridge_attempt_count=(
+                    EventOrderRouteModel.bridge_attempt_count + 1
+                ),
+                bridge_available_at=(
+                    func.now() + timedelta(seconds=backoff_seconds)
+                ),
                 bridge_last_error=error[:2000],
                 updated_at=func.now(),
             )
         )
+
         await session.execute(stmt)

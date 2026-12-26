@@ -1,6 +1,4 @@
 
-
-
 """Centralized configuration for the Event Bus package."""
 
 from functools import lru_cache
@@ -41,8 +39,12 @@ class EventBusSettings(BaseSettings):
         default=1,
         ge=1,
     )
+    bridge_workers: int = Field(
+        default=1,
+        ge=1,
+    )
 
-    # Processing
+    # General processing
     batch_size: int = Field(
         default=100,
         ge=1,
@@ -62,30 +64,6 @@ class EventBusSettings(BaseSettings):
         le=3600,
     )
 
-    # Archiving
-    archive_batch_size: int = Field(
-        default=100,
-        ge=1,
-        le=10000,
-    )
-     # Worker concurrency
-    publisher_workers: int = Field(
-        default=2,
-        ge=1,
-    )
-    consumer_workers: int = Field(
-        default=4,
-        ge=1,
-    )
-    recovery_workers: int = Field(
-        default=1,
-        ge=1,
-    )
-    bridge_workers: int = Field(
-        default=1,
-        ge=1,
-    )
-
     # Bridge
     bridge_batch_size: int = Field(
         default=50,
@@ -101,6 +79,13 @@ class EventBusSettings(BaseSettings):
         default=0.5,
         gt=0,
         le=3600,
+    )
+
+    # Archiving
+    archive_batch_size: int = Field(
+        default=100,
+        ge=1,
+        le=10000,
     )
 
 

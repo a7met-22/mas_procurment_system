@@ -7,7 +7,13 @@
 3. يبني أسماء Redis Streams اعتماداً على إصدار الـTopology.
 4. يسترجع Routing المحفوظ للطلب دون إعادة حسابه أو تغييره.
 5. يدعم قراءة حالة الترحيل دون تنفيذ Dual Publishing.
-ملاحظة مهمة: معالجة migration_barrier_sequence وتوجيه الأحداث القديمة والجديدة ستُحسم في ملف migration.py؛ لا نريد أن يوجّه هذا الملف الحدث مرتين."""
+ملاحظة مهمة: معالجة migration_barrier_sequence وتوجيه الأحداث القديمة والجديدة ستُحسم في ملف migration.py؛ لا نريد أن يوجّه هذا الملف الحدث مرتين.
+
+- calculate_shard: أصبح يقبل Routing Key عام، سواء order_id أو event_id.
+- resolve_order_route: يسترجع الـRoute المحفوظ دون إعادة حسابه.
+- resolve_event_destination: أزلناه؛ لأن قرار الـBarrier والوجهة أثناء Migration مسؤولية TopologyMigrationManager.
+- لا يوجد Dual Publishing ولا تعديل على الـRouting المحفوظ."""
+
 
 from __future__ import annotations
 
@@ -34,7 +40,7 @@ class RouteDestination:
 
 
 class EventRouter:
-    """Resolves persisted routes and calculates deterministic shard assignments."""
+    """Resolve persisted routes and calculate deterministic shard assignments."""
 
     def __init__(
         self,
@@ -43,19 +49,36 @@ class EventRouter:
         self._repository = repository or TopologyRepository()
 
     @staticmethod
+    def _validate_routing_key(routing_key: str) -> None:
+        if (
+            not isinstance(routing_key, str)
+            or not routing_key
+            or not routing_key.strip()
+            or len(routing_key) > 128
+        ):
+            raise ValueError("Invalid routing_key")
+
+        # Prevent Redis Cluster hash-tag manipulation and control characters.
+        if any(char in routing_key for char in "{}\r\n"):
+            raise ValueError("Invalid characters in routing_key")
+
+    @staticmethod
     def calculate_shard(
-        order_id: str,
+        routing_key: str,
         *,
         shard_count: int,
         hash_algorithm: str = "CRC32",
         hash_version: int = 1,
     ) -> int:
-        """Calculate a deterministic shard index."""
+        """Calculate a deterministic shard index from any canonical routing key."""
 
-        if not order_id or not order_id.strip() or len(order_id) > 128:
-            raise ValueError("Invalid order_id")
+        EventRouter._validate_routing_key(routing_key)
 
-        if not 1 <= shard_count <= 256:
+        if (
+            not isinstance(shard_count, int)
+            or isinstance(shard_count, bool)
+            or not 1 <= shard_count <= 256
+        ):
             raise ValueError("shard_count must be between 1 and 256")
 
         if hash_algorithm != "CRC32":
@@ -64,7 +87,10 @@ class EventRouter:
         if hash_version != 1:
             raise ValueError("Unsupported CRC32 hash version")
 
-        hash_value = zlib.crc32(order_id.encode("utf-8")) & 0xFFFFFFFF
+        hash_value = zlib.crc32(
+            routing_key.encode("utf-8")
+        ) & 0xFFFFFFFF
+
         return hash_value % shard_count
 
     @staticmethod
@@ -77,16 +103,36 @@ class EventRouter:
     ) -> str:
         """Build a deterministic Redis Stream name."""
 
-        if not stream_prefix or not stream_prefix.strip():
-            raise ValueError("stream_prefix cannot be empty")
+        if (
+            not isinstance(stream_prefix, str)
+            or not stream_prefix
+            or not stream_prefix.strip()
+            or len(stream_prefix) > 128
+        ):
+            raise ValueError("Invalid stream_prefix")
 
-        if topology_version < 1:
+        if any(char in stream_prefix for char in "{}\r\n"):
+            raise ValueError("Invalid characters in stream_prefix")
+
+        if (
+            not isinstance(topology_version, int)
+            or isinstance(topology_version, bool)
+            or topology_version < 1
+        ):
             raise ValueError("topology_version must be positive")
 
-        if not 1 <= shard_count <= 256:
+        if (
+            not isinstance(shard_count, int)
+            or isinstance(shard_count, bool)
+            or not 1 <= shard_count <= 256
+        ):
             raise ValueError("shard_count must be between 1 and 256")
 
-        if not 0 <= shard_index < shard_count:
+        if (
+            not isinstance(shard_index, int)
+            or isinstance(shard_index, bool)
+            or not 0 <= shard_index < shard_count
+        ):
             raise ValueError("shard_index is outside the topology")
 
         return (
@@ -100,10 +146,9 @@ class EventRouter:
         *,
         for_update: bool = False,
     ) -> RouteDestination:
-        """Resolve the persisted source-authoritative route for an order."""
+        """Resolve the persisted authoritative route without recalculating it."""
 
-        if not order_id or not order_id.strip() or len(order_id) > 128:
-            raise ValueError("Invalid order_id")
+        self._validate_routing_key(order_id)
 
         route: EventOrderRouteModel | None = (
             await self._repository.get_order_route(
@@ -124,12 +169,22 @@ class EventRouter:
         if topology is None:
             raise RuntimeError("Assigned topology does not exist")
 
+        if not 1 <= topology.shard_count <= 256:
+            raise RuntimeError("Persisted topology shard_count is invalid")
+
         if not 0 <= route.shard_index < topology.shard_count:
             raise RuntimeError("Persisted shard index is invalid")
+
+        if route.topology_version != topology.topology_version:
+            raise RuntimeError("Route topology version mismatch")
+
+        if route.routing_revision < 1:
+            raise RuntimeError("Persisted routing revision is invalid")
 
         if route.migration_state == "MIGRATING":
             if (
                 route.migration_barrier_sequence is None
+                or route.migration_barrier_sequence < 0
                 or route.target_topology_version is None
                 or route.target_shard_index is None
                 or route.migration_id is None
@@ -143,7 +198,9 @@ class EventRouter:
                 or route.target_shard_index is not None
                 or route.migration_id is not None
             ):
-                raise RuntimeError("Unexpected migration metadata on stable route")
+                raise RuntimeError(
+                    "Unexpected migration metadata on stable route"
+                )
 
         else:
             raise RuntimeError("Unsupported migration state")
@@ -164,37 +221,6 @@ class EventRouter:
             migration_state=route.migration_state,
             migration_barrier_sequence=route.migration_barrier_sequence,
         )
-
-    async def resolve_event_destination(
-        self,
-        session: AsyncSession,
-        *,
-        order_id: str,
-        aggregate_sequence: int,
-    ) -> RouteDestination | None:
-        """Resolve an event destination without dual publishing.
-
-        Events beyond an active migration barrier remain held until cutover.
-        """
-
-        if aggregate_sequence < 1:
-            raise ValueError("aggregate_sequence must be positive")
-
-        route = await self.resolve_order_route(
-            session,
-            order_id,
-        )
-
-        if route.migration_state == "MIGRATING":
-            barrier = route.migration_barrier_sequence
-
-            if barrier is None:
-                raise RuntimeError("Migration barrier is missing")
-
-            if aggregate_sequence > barrier:
-                return None
-
-        return route
 
     async def calculate_new_order_shard(
         self,
