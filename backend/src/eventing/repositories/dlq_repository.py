@@ -246,7 +246,13 @@ class DeadLetterRepository:
         dead_letter_id: UUID,
     ) -> EventDeadLetterModel | None:
         """Retrieve a dead-letter record by primary key."""
-        return await session.get(EventDeadLetterModel, dead_letter_id)
+        stmt = (
+            select(EventDeadLetterModel)
+            .where(EventDeadLetterModel.dead_letter_id == dead_letter_id)
+            .execution_options(populate_existing=True)
+        )
+
+        return await session.scalar(stmt)
 
     async def get_by_origin(
         self,
@@ -345,6 +351,14 @@ class DeadLetterRepository:
         record.updated_at = func.clock_timestamp()
 
         await session.flush()
+
+        await session.refresh(
+            record,
+            attribute_names=[
+                "locked_until",
+                "updated_at",
+            ],
+        )
 
         return record
 

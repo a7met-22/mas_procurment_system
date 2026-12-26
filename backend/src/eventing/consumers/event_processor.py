@@ -9,8 +9,6 @@ from enum import Enum
 from typing import Any, Mapping
 from uuid import UUID
 
-from sqlalchemy.ext.asyncio import AsyncSession
-
 from src.core.logger import get_logger
 from src.eventing.repositories.consumer_repository import ConsumerRepository
 
@@ -37,10 +35,8 @@ class ProcessingResult:
     @property
     def acknowledged(self) -> bool:
         """
-        Indicates whether the Redis message is safe to acknowledge.
-
-        DLQ persistence for EXHAUSTED messages is handled by the
-        recovery/DLQ integration step, not by this processor.
+        A message is safe to ACK only after durable processing.
+        DLQ persistence for exhausted messages is handled separately.
         """
         return self.status in {
             ProcessingStatus.PROCESSED,
@@ -50,10 +46,10 @@ class ProcessingResult:
 
 class EventProcessor:
     """
-    Processes one Redis Stream event using durable PostgreSQL receipts.
+    Process Redis Stream events using durable PostgreSQL receipts.
 
-    PostgreSQL owns processing idempotency.
-    Redis ACK is deliberately handled by the Consumer Worker.
+    PostgreSQL owns processing idempotency and lease ownership.
+    Redis ACK is exclusively managed by the consumer worker.
     """
 
     def __init__(
@@ -109,6 +105,7 @@ class EventProcessor:
 
         try:
             raw_data = self._get_field(fields, "data")
+
             if raw_data is None:
                 return ProcessingResult(
                     status=ProcessingStatus.INVALID,
@@ -128,6 +125,7 @@ class EventProcessor:
                 raise ValueError("Event envelope has an invalid event_type")
 
             stream_event_id = self._get_field(fields, "event_id")
+
             if stream_event_id is not None:
                 if UUID(str(self._to_text(stream_event_id))) != event_id:
                     raise ValueError(
@@ -136,8 +134,15 @@ class EventProcessor:
 
             payload_hash = hashlib.sha256(payload_bytes).hexdigest()
 
-        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        except (
+            KeyError,
+            TypeError,
+            ValueError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+        ) as exc:
             logger.warning("Invalid event message: %s", exc)
+
             return ProcessingResult(
                 status=ProcessingStatus.INVALID,
                 error=str(exc),
@@ -227,7 +232,10 @@ class EventProcessor:
             name=f"consumer-handler-{event_id}",
         )
 
-        lease_lost_task = asyncio.create_task(lease_lost.wait())
+        lease_lost_task = asyncio.create_task(
+            lease_lost.wait(),
+            name=f"consumer-lease-monitor-{event_id}",
+        )
 
         try:
             done, _ = await asyncio.wait(
@@ -236,8 +244,7 @@ class EventProcessor:
             )
 
             if lease_lost_task in done and lease_lost.is_set():
-                handler_task.cancel()
-                await asyncio.gather(handler_task, return_exceptions=True)
+                await self._cancel_and_wait(handler_task)
 
                 return ProcessingResult(
                     status=ProcessingStatus.LEASE_LOST,
@@ -249,7 +256,9 @@ class EventProcessor:
             await handler_task
 
         except asyncio.CancelledError:
-            handler_task.cancel()
+            # Do not mark the receipt as FAILED here.
+            # The handler outcome may be uncertain.
+            await self._cancel_and_wait(handler_task)
             raise
 
         except Exception as exc:
@@ -312,12 +321,17 @@ class EventProcessor:
                 ),
                 event_id=event_id,
                 receipt_id=receipt_id,
-                error=None if processed else "Fenced completion update rejected",
+                error=(
+                    None
+                    if processed
+                    else "Fenced completion update rejected"
+                ),
             )
 
         finally:
+            stop_renewal.set()
+
             if not renewal_task.done():
-                stop_renewal.set()
                 renewal_task.cancel()
 
             if not lease_lost_task.done():
@@ -344,6 +358,7 @@ class EventProcessor:
                     timeout=self._renewal_interval,
                 )
                 return
+
             except asyncio.TimeoutError:
                 pass
 
@@ -370,6 +385,7 @@ class EventProcessor:
                     "Failed to renew consumer lease for receipt %s",
                     receipt_id,
                 )
+
                 # Fail closed: ownership cannot be guaranteed.
                 lease_lost.set()
                 return
@@ -403,8 +419,15 @@ class EventProcessor:
                     receipt_id=receipt_id,
                     worker_id=self._worker_id,
                     lease_token=lease_token,
-                    last_error=error[:4000],
+                    error=error[:4000],
                 )
+
+    @staticmethod
+    async def _cancel_and_wait(task: asyncio.Task) -> None:
+        if not task.done():
+            task.cancel()
+
+        await asyncio.gather(task, return_exceptions=True)
 
     @staticmethod
     async def _stop_renewal(
@@ -413,17 +436,30 @@ class EventProcessor:
         lease_lost_task: asyncio.Task,
     ) -> None:
         stop_event.set()
-        renewal_task.cancel()
-        await asyncio.gather(renewal_task, return_exceptions=True)
+
+        if not renewal_task.done():
+            renewal_task.cancel()
+
+        await asyncio.gather(
+            renewal_task,
+            return_exceptions=True,
+        )
 
         if not lease_lost_task.done():
             lease_lost_task.cancel()
 
-        await asyncio.gather(lease_lost_task, return_exceptions=True)
+        await asyncio.gather(
+            lease_lost_task,
+            return_exceptions=True,
+        )
 
     @staticmethod
-    def _get_field(fields: Mapping[Any, Any], name: str) -> Any | None:
+    def _get_field(
+        fields: Mapping[Any, Any],
+        name: str,
+    ) -> Any | None:
         value = fields.get(name)
+
         if value is not None:
             return value
 
@@ -433,14 +469,18 @@ class EventProcessor:
     def _to_bytes(value: Any) -> bytes:
         if isinstance(value, bytes):
             return value
+
         if isinstance(value, str):
             return value.encode("utf-8")
+
         raise TypeError("Redis message data must be bytes or str")
 
     @staticmethod
     def _to_text(value: Any) -> str:
         if isinstance(value, bytes):
             return value.decode("utf-8")
+
         if isinstance(value, str):
             return value
+
         raise TypeError("Redis event_id must be bytes or str")
