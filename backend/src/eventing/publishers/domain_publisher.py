@@ -6,7 +6,7 @@ Redis Streams is the event transport layer.
 """
 
 from __future__ import annotations
-
+from uuid import UUID
 import json
 import logging
 from datetime import date, datetime
@@ -30,6 +30,67 @@ DEAD_STATUS = "DEAD"
 
 MAX_RETRY_DELAY_SECONDS = 60
 BASE_RETRY_DELAY_SECONDS = 2
+
+
+_IDEMPOTENT_XADD_SCRIPT = """
+local existing_raw = redis.call('GET', KEYS[1])
+
+if existing_raw then
+    local ok, marker = pcall(cjson.decode, existing_raw)
+
+    if not ok or type(marker) ~= 'table' then
+        return redis.error_reply('INVALID_PUBLISH_DEDUPE_MARKER')
+    end
+
+    if type(marker.stream_name) ~= 'string'
+        or type(marker.message_id) ~= 'string' then
+        return redis.error_reply('INVALID_PUBLISH_DEDUPE_MARKER')
+    end
+
+    if marker.stream_name ~= ARGV[1] then
+        return redis.error_reply('EVENT_STREAM_ROUTE_CONFLICT')
+    end
+
+    local existing_entries = redis.call(
+        'XRANGE',
+        KEYS[2],
+        marker.message_id,
+        marker.message_id,
+        'COUNT',
+        1
+    )
+
+    if #existing_entries > 0 then
+        redis.call('EXPIRE', KEYS[1], tonumber(ARGV[4]))
+        return {marker.message_id, 0}
+    end
+end
+
+local message_id = redis.call(
+    'XADD',
+    KEYS[2],
+    '*',
+    'event_id',
+    ARGV[2],
+    'data',
+    ARGV[3]
+)
+
+local marker = cjson.encode({
+    stream_name = ARGV[1],
+    message_id = message_id
+})
+
+redis.call(
+    'SET',
+    KEYS[1],
+    marker,
+    'EX',
+    tonumber(ARGV[4])
+)
+
+return {message_id, 1}
+"""
 
 
 class DomainPublisher:
@@ -150,17 +211,21 @@ class DomainPublisher:
             )
 
             # Redis I/O deliberately runs outside the PostgreSQL transaction.
-            broker_message_id = await self._redis.xadd(
-                stream_name,
-                {
-                    "event_id": str(event_id),
-                    "data": serialized_envelope,
-                },
+            broker_message_id, was_appended = (
+                await self._append_to_stream_idempotently(
+                    event_id=event_id,
+                    stream_name=stream_name,
+                    serialized_envelope=serialized_envelope,
+                )
             )
 
-            broker_message_id = self._normalize_message_id(
-                broker_message_id
-            )
+            if not was_appended:
+                logger.info(
+                    "domain_event_redis_append_deduplicated",
+                    event_id=str(event_id),
+                    stream_name=stream_name,
+                    broker_message_id=broker_message_id,
+                )
 
             return await self._finalize_publication(
                 event_id=event_id,
@@ -453,3 +518,62 @@ class DomainPublisher:
         raise TypeError(
             f"Unsupported JSON value type: {type(value).__name__}"
         )
+
+    async def _append_to_stream_idempotently(
+        self,
+        *,
+        event_id: UUID,
+        stream_name: str,
+        serialized_envelope: str,
+    ) -> tuple[str, bool]:
+        """Append an event once within the configured deduplication window."""
+
+        if not isinstance(event_id, UUID):
+            raise ValueError("event_id must be a UUID")
+
+        if not isinstance(stream_name, str) or not stream_name.strip():
+            raise ValueError("stream_name must not be empty")
+
+        if (
+            not isinstance(serialized_envelope, str)
+            or not serialized_envelope
+        ):
+            raise ValueError("serialized_envelope must not be empty")
+
+        dedupe_ttl = self._settings.redis_publish_dedupe_ttl_seconds
+
+        marker_key = (
+            f"eventbus:publish-dedupe:v1:{event_id}"
+        )
+
+        result = await self._redis.eval(
+            _IDEMPOTENT_XADD_SCRIPT,
+            2,
+            marker_key,
+            stream_name,
+            stream_name,
+            str(event_id),
+            serialized_envelope,
+            dedupe_ttl,
+        )
+
+        if not isinstance(result, (list, tuple)) or len(result) != 2:
+            raise RuntimeError(
+                "Redis idempotent append returned an invalid response"
+            )
+
+        message_id = self._normalize_message_id(result[0])
+
+        try:
+            append_status = int(result[1])
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(
+                "Redis idempotent append returned an invalid status"
+            ) from exc
+
+        if append_status not in (0, 1):
+            raise RuntimeError(
+                "Redis idempotent append returned an unknown status"
+            )
+
+        return message_id, append_status == 1

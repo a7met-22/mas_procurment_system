@@ -44,6 +44,7 @@ _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _IDEMPOTENCY_PK_CONSTRAINT = "processed_idempotency_records_pkey"
 _CURRENT_SCHEMA_VERSION = 1
+_CURRENT_OUTBOX_EVENT_SCHEMA_VERSION = 1
 
 ALLOWED_ORDER_COLUMNS = frozenset({
     "project_reference_code",
@@ -720,6 +721,7 @@ class PostgresBlackboardRepository:
                             order_revision=new_revision,
                             slot_revision=None,
                             event_type="ORDER_UPDATED",
+                            schema_version=_CURRENT_OUTBOX_EVENT_SCHEMA_VERSION,
                             payload={
                                 "order_id": order_id,
                                 "order_revision": new_revision,
@@ -957,6 +959,7 @@ class PostgresBlackboardRepository:
                             order_revision=current_revision,
                             slot_revision=new_slot_revision,
                             event_type="AGENT_SLOT_COMMITTED",
+                            schema_version=_CURRENT_OUTBOX_EVENT_SCHEMA_VERSION,
                             payload={
                                 "order_id": order_id,
                                 "board_type": parsed_board.value,

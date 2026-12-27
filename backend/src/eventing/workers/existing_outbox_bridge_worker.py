@@ -1,4 +1,4 @@
-"""Background worker running ExistingOutboxBridge with settings & CircuitBreaker."""
+"""Background worker for bridging ORDER_WORKFLOW events."""
 
 from __future__ import annotations
 
@@ -20,11 +20,12 @@ from src.eventing.config.event_settings import (
     get_event_settings,
 )
 
+
 logger = get_logger("existing_outbox_bridge_worker")
 
 
 class ExistingOutboxBridgeWorker:
-    """Stateless worker bridging ORDER_WORKFLOW events into Event Bus publications."""
+    """Bridge order events into Event Bus publications."""
 
     def __init__(
         self,
@@ -37,8 +38,17 @@ class ExistingOutboxBridgeWorker:
     ) -> None:
         self._settings = settings or get_event_settings()
         self._session_factory = session_factory
-        self._bridge = bridge or ExistingOutboxBridge(settings=self._settings)
-        self._worker_id = worker_id or f"bridge-{uuid4().hex[:12]}"
+        self._bridge = bridge or ExistingOutboxBridge(
+            settings=self._settings
+        )
+
+        self._worker_id = (
+            worker_id or f"bridge-{uuid4().hex[:12]}"
+        )
+
+        if not isinstance(self._worker_id, str) or not self._worker_id.strip():
+            raise ValueError("worker_id must be a non-empty string")
+
         self._cb = circuit_breaker or AsyncCircuitBreaker(
             service_name="existing_outbox_bridge_db",
             retryable_exceptions=(
@@ -47,9 +57,13 @@ class ExistingOutboxBridgeWorker:
                 asyncio.TimeoutError,
             ),
         )
+
+        self._stop_event = asyncio.Event()
         self._running = False
 
     async def _fetch_candidates(self) -> list[str]:
+        """Fetch candidate orders using an isolated database session."""
+
         async with self._session_factory() as session:
             return await self._bridge.find_candidate_orders(
                 session,
@@ -57,28 +71,39 @@ class ExistingOutboxBridgeWorker:
             )
 
     async def _bridge_order_tx(self, order_id: str) -> int:
+        """Bridge one order inside its own database transaction."""
+
         async with self._session_factory() as session:
             async with session.begin():
                 outcome = await self._bridge.bridge_single_order(
                     session,
                     order_id=order_id,
-                    max_events_per_order=self._settings.bridge_max_events_per_order,
+                    max_events_per_order=(
+                        self._settings.bridge_max_events_per_order
+                    ),
                 )
+
                 return outcome.bridged_count
 
     async def _process_single_order(self, order_id: str) -> int:
-        """Execute per-order transaction protected by the system Circuit Breaker."""
+        """Bridge one order with Circuit Breaker protection."""
 
         try:
-            return await self._cb.call(self._bridge_order_tx, order_id)
+            return await self._cb.call(
+                self._bridge_order_tx,
+                order_id,
+            )
 
         except CircuitBreakerOpenError:
-            # الدائرة مفتوحة بسبب تعطل عام في الداتابيز؛ لا نسجل خطأ على الطلب
+            # A globally open database circuit must not penalize an order.
+            raise
+
+        except asyncio.CancelledError:
             raise
 
         except Exception as exc:
             error_msg = f"{type(exc).__name__}: {exc}"
-            # نستخدم إعدادات الـ Circuit Breaker لحساب التأخير العشوائي الموحد
+
             delay = random.uniform(
                 self._cb.base_delay,
                 self._cb.max_delay,
@@ -101,9 +126,14 @@ class ExistingOutboxBridgeWorker:
                             error=error_msg,
                             backoff_seconds=delay,
                         )
+
+            except asyncio.CancelledError:
+                raise
+
             except Exception as record_exc:
                 logger.error(
                     "order_bridge_failure_record_error",
+                    worker_id=self._worker_id,
                     order_id=order_id,
                     error=str(record_exc),
                 )
@@ -111,61 +141,118 @@ class ExistingOutboxBridgeWorker:
             return 0
 
     async def run_once(self) -> int:
-        """Discover candidate orders and bridge each in an isolated transaction."""
+        """Discover and bridge a batch of candidate orders."""
 
-        candidate_orders = await self._cb.call(self._fetch_candidates)
+        if self._stop_event.is_set():
+            return 0
+
+        candidate_orders = await self._cb.call(
+            self._fetch_candidates
+        )
 
         if not candidate_orders:
             return 0
 
         total_bridged = 0
+
         for order_id in candidate_orders:
-            if not self._running:
+            # Do not begin another order after shutdown is requested.
+            if self._stop_event.is_set():
                 break
-            total_bridged += await self._process_single_order(order_id)
+
+            total_bridged += await self._process_single_order(
+                order_id
+            )
 
         return total_bridged
 
+    async def _wait_for_stop(self, timeout_seconds: float) -> None:
+        """Wait for a timeout or an immediate shutdown signal."""
+
+        try:
+            await asyncio.wait_for(
+                self._stop_event.wait(),
+                timeout=timeout_seconds,
+            )
+
+        except asyncio.TimeoutError:
+            pass
+
     async def run_forever(self) -> None:
+        """Run bridge cycles until graceful shutdown is requested."""
+
+        if self._running:
+            raise RuntimeError(
+                "ExistingOutboxBridgeWorker is already running"
+            )
+
         self._running = True
+        self._stop_event.clear()
+
         logger.info(
             "existing_outbox_bridge_worker_started",
             worker_id=self._worker_id,
             batch_size=self._settings.bridge_batch_size,
-            max_events_per_order=self._settings.bridge_max_events_per_order,
+            max_events_per_order=(
+                self._settings.bridge_max_events_per_order
+            ),
             poll_interval=self._settings.bridge_poll_interval_seconds,
         )
 
         try:
-            while self._running:
+            while not self._stop_event.is_set():
                 try:
                     bridged_count = await self.run_once()
+
                     if bridged_count == 0:
-                        await asyncio.sleep(self._settings.bridge_poll_interval_seconds)
+                        await self._wait_for_stop(
+                            self._settings.bridge_poll_interval_seconds
+                        )
 
                 except CircuitBreakerOpenError:
                     logger.warning(
                         "existing_outbox_bridge_circuit_open_backing_off",
                         worker_id=self._worker_id,
-                        sleep_seconds=self._cb.recovery_timeout_seconds,
+                        sleep_seconds=(
+                            self._cb.recovery_timeout_seconds
+                        ),
                     )
-                    await asyncio.sleep(self._cb.recovery_timeout_seconds)
+
+                    await self._wait_for_stop(
+                        self._cb.recovery_timeout_seconds
+                    )
 
                 except asyncio.CancelledError:
                     raise
 
-                except Exception as loop_exc:
-                    logger.error(
+                except Exception:
+                    logger.exception(
                         "existing_outbox_bridge_loop_error",
                         worker_id=self._worker_id,
-                        error=str(loop_exc),
                     )
-                    await asyncio.sleep(self._settings.bridge_poll_interval_seconds)
+
+                    await self._wait_for_stop(
+                        self._settings.bridge_poll_interval_seconds
+                    )
+
         finally:
+            self._stop_event.set()
+            self._running = False
+
             logger.info(
                 "existing_outbox_bridge_worker_stopped",
                 worker_id=self._worker_id,
             )
 
     def stop(self) -> None:
-        self._running = False
+        """Request graceful shutdown without blocking the event loop."""
+
+        if not self._running:
+            return
+
+        logger.info(
+            "existing_outbox_bridge_shutdown_requested",
+            worker_id=self._worker_id,
+        )
+
+        self._stop_event.set()

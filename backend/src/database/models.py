@@ -161,6 +161,14 @@ class OutboxEventModel(Base):
     slot_revision: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
 
     event_type: Mapped[str] = mapped_column(String(32), nullable=False)
+
+    schema_version: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=1,
+        server_default=text("1"),
+    )
+
     payload: Mapped[Dict[str, Any]] = mapped_column(JSONB, nullable=False)
 
     status: Mapped[str] = mapped_column(
@@ -206,6 +214,10 @@ class OutboxEventModel(Base):
             name="chk_outbox_status",
         ),
         CheckConstraint("attempt_count >= 0", name="chk_outbox_attempt_non_negative"),
+        CheckConstraint(
+            "schema_version >= 1",
+             name="chk_outbox_schema_version",
+            ),
         
 
     )

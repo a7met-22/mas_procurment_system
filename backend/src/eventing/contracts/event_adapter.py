@@ -1,16 +1,4 @@
-
-"""Convert persisted domain events into validated Event Bus envelopes.
-
-DomainEventSource: يحدد الحد الأدنى من خصائص المصدر دون استيراد ORM أو تشغيل إعدادات قاعدة البيانات.
-
-to_envelope: يحول الحدث إلى العقد المتفق عليه ويتحقق من الحقول.
-
-safe_payload: يتحقق من صلاحية JSON وينشئ نسخة مستقلة من البيانات.
-
-يرفض أي حدث ليس SYSTEM_DOMAIN أو يحتوي على order_id أو aggregate_sequence.
-
-لا ينفذ أي اتصال خارجي؛ لذلك يبقى قابلاً للاختبار بشكل مستقل."""
-
+"""Convert persisted business events into validated Event Bus envelopes."""
 
 from __future__ import annotations
 
@@ -18,6 +6,11 @@ import json
 from datetime import datetime
 from typing import Any, Protocol
 from uuid import UUID
+
+from src.eventing.contracts.business_event_catalog import (
+    DEFAULT_EVENT_CATALOG,
+    EventCatalog,
+)
 
 
 class DomainEventSource(Protocol):
@@ -36,7 +29,7 @@ class DomainEventSource(Protocol):
 
 
 class OrderEventSource(Protocol):
-    """Required attributes from a persisted legacy order outbox event."""
+    """Required attributes from a persisted order outbox event."""
 
     event_id: UUID
     order_id: str
@@ -44,15 +37,19 @@ class OrderEventSource(Protocol):
     order_revision: int
     slot_revision: int | None
     event_type: str
+    schema_version: int
     payload: dict[str, Any]
     created_at: datetime
 
 
 class EventAdapter:
-    """Build validated Event Bus envelopes from persisted event records."""
+    """Build canonical, catalog-validated Event Bus envelopes."""
 
     @staticmethod
-    def _validate_positive_integer(value: int, field_name: str) -> None:
+    def _validate_positive_integer(
+        value: int,
+        field_name: str,
+    ) -> None:
         if (
             not isinstance(value, int)
             or isinstance(value, bool)
@@ -75,15 +72,22 @@ class EventAdapter:
             raise ValueError(f"Invalid {field_name}")
 
     @staticmethod
-    def _validate_datetime(value: datetime, field_name: str) -> None:
+    def _validate_datetime(
+        value: datetime,
+        field_name: str,
+    ) -> None:
         if not isinstance(value, datetime):
             raise ValueError(f"{field_name} must be a datetime")
 
         if value.tzinfo is None or value.utcoffset() is None:
-            raise ValueError(f"{field_name} must be timezone-aware")
+            raise ValueError(
+                f"{field_name} must be timezone-aware"
+            )
 
     @staticmethod
-    def _safe_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    def _safe_payload(
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
         """Validate JSON compatibility and detach mutable source data."""
 
         if not isinstance(payload, dict):
@@ -95,6 +99,7 @@ class EventAdapter:
                     payload,
                     ensure_ascii=False,
                     allow_nan=False,
+                    separators=(",", ":"),
                 )
             )
         except (TypeError, ValueError, OverflowError) as exc:
@@ -123,8 +128,9 @@ class EventAdapter:
         *,
         topology_version: int,
         routing_revision: int,
+        catalog: EventCatalog = DEFAULT_EVENT_CATALOG,
     ) -> dict[str, Any]:
-        """Convert a SYSTEM_DOMAIN event into its canonical envelope."""
+        """Convert and validate a SYSTEM_DOMAIN event."""
 
         if not isinstance(event.event_id, UUID):
             raise ValueError("event_id must be a UUID")
@@ -133,7 +139,9 @@ class EventAdapter:
         EventAdapter._validate_text(event.producer, "producer")
 
         if event.event_scope != "SYSTEM_DOMAIN":
-            raise ValueError("Only SYSTEM_DOMAIN events are supported")
+            raise ValueError(
+                "Only SYSTEM_DOMAIN events are supported"
+            )
 
         EventAdapter._validate_positive_integer(
             event.schema_version,
@@ -168,6 +176,14 @@ class EventAdapter:
                 "correlation_id",
             )
 
+        # Strict contract validation happens before envelope creation.
+        validated_payload = catalog.validate(
+            event_type=event.event_type,
+            event_scope=event.event_scope,
+            schema_version=event.schema_version,
+            payload=event.payload,
+        )
+
         return {
             "event_id": str(event.event_id),
             "event_type": event.event_type,
@@ -179,7 +195,7 @@ class EventAdapter:
             "topology_version": topology_version,
             "routing_revision": routing_revision,
             "aggregate_sequence": None,
-            "payload": EventAdapter._safe_payload(event.payload),
+            "payload": validated_payload,
         }
 
     @staticmethod
@@ -190,8 +206,9 @@ class EventAdapter:
         schema_version: int,
         topology_version: int,
         routing_revision: int,
+        catalog: EventCatalog = DEFAULT_EVENT_CATALOG,
     ) -> dict[str, Any]:
-        """Convert an ORDER_WORKFLOW event into its canonical envelope."""
+        """Convert and validate an ORDER_WORKFLOW event."""
 
         if not isinstance(event.event_id, UUID):
             raise ValueError("event_id must be a UUID")
@@ -228,6 +245,14 @@ class EventAdapter:
             "created_at",
         )
 
+        # Strict contract validation happens before envelope creation.
+        validated_payload = catalog.validate(
+            event_type=event.event_type,
+            event_scope="ORDER_WORKFLOW",
+            schema_version=schema_version,
+            payload=event.payload,
+        )
+
         return {
             "event_id": str(event.event_id),
             "event_type": event.event_type,
@@ -241,5 +266,5 @@ class EventAdapter:
             "slot_revision": event.slot_revision,
             "topology_version": topology_version,
             "routing_revision": routing_revision,
-            "payload": EventAdapter._safe_payload(event.payload),
+            "payload": validated_payload,
         }

@@ -127,7 +127,7 @@ class DomainOutboxRepository:
         if lease_seconds < 1:
             raise ValueError("lease_seconds must be positive")
 
-        now = func.now()
+        now = func.clock_timestamp()
 
         candidates = (
             select(DomainEventOutboxModel.event_id)
@@ -204,6 +204,8 @@ class DomainOutboxRepository:
                 DomainEventOutboxModel.status == "PROCESSING",
                 DomainEventOutboxModel.locked_by == worker_id,
                 DomainEventOutboxModel.lease_token == lease_token,
+                DomainEventOutboxModel.locked_until
+                > func.clock_timestamp(),
                 durable_publication,
             )
             .values(
@@ -240,6 +242,7 @@ class DomainOutboxRepository:
         statement = (
             update(DomainEventOutboxModel)
             .where(
+                DomainEventOutboxModel.locked_until > func.clock_timestamp(),
                 DomainEventOutboxModel.event_id == event_id,
                 DomainEventOutboxModel.status == "PROCESSING",
                 DomainEventOutboxModel.locked_by == worker_id,
@@ -281,6 +284,7 @@ class DomainOutboxRepository:
         statement = (
             update(DomainEventOutboxModel)
             .where(
+                DomainEventOutboxModel.locked_until > func.clock_timestamp(),
                 DomainEventOutboxModel.event_id == event_id,
                 DomainEventOutboxModel.status == "PROCESSING",
                 DomainEventOutboxModel.locked_by == worker_id,

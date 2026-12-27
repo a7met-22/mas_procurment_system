@@ -1,16 +1,10 @@
-
-"""Independent background worker for publishing SYSTEM_DOMAIN events.
-
-publisher_factory	ينشئ Publisher مستقلاً لكل Worker
-publisher_workers	عدد Workers المتوازية
-poll_interval_seconds	فترة الانتظار بين دورات الفحص
-shutdown_timeout_seconds	أقصى انتظار للإيقاف المنظم
-worker_group_id	هوية مجموعة العمال، وتُولّد تلقائياً عند عدم تمريرها"""
+"""Independent background worker group for SYSTEM_DOMAIN publication."""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from math import isfinite
 from uuid import uuid4
 
 from src.core.logger import get_logger
@@ -35,13 +29,37 @@ class EventPublisherWorker:
         shutdown_timeout_seconds: float = 30.0,
         worker_group_id: str | None = None,
     ) -> None:
-        if shutdown_timeout_seconds <= 0:
-            raise ValueError("shutdown_timeout_seconds must be positive")
+        if not callable(publisher_factory):
+            raise TypeError("publisher_factory must be callable")
+
+        if (
+            isinstance(shutdown_timeout_seconds, bool)
+            or not isinstance(shutdown_timeout_seconds, (int, float))
+            or not isfinite(shutdown_timeout_seconds)
+            or shutdown_timeout_seconds <= 0
+        ):
+            raise ValueError(
+                "shutdown_timeout_seconds must be a positive finite number"
+            )
+
+        if worker_group_id is not None:
+            if (
+                not isinstance(worker_group_id, str)
+                or not worker_group_id.strip()
+                or len(worker_group_id) > 128
+            ):
+                raise ValueError("Invalid worker_group_id")
 
         self._settings = settings or get_event_settings()
         self._publisher_factory = publisher_factory
-        self._shutdown_timeout_seconds = shutdown_timeout_seconds
-        self._worker_group_id = worker_group_id or f"publisher-{uuid4().hex[:12]}"
+        self._shutdown_timeout_seconds = float(
+            shutdown_timeout_seconds
+        )
+
+        self._worker_group_id = (
+            worker_group_id
+            or f"publisher-{uuid4().hex[:12]}"
+        )
 
         self._stop_event = asyncio.Event()
         self._running = False
@@ -87,6 +105,7 @@ class EventPublisherWorker:
                         worker_id=worker_id,
                         error=str(exc),
                     )
+
                     await self._wait_for_next_poll()
 
         finally:
@@ -96,7 +115,7 @@ class EventPublisherWorker:
             )
 
     async def _wait_for_next_poll(self) -> None:
-        """Wait for the polling interval or an immediate shutdown signal."""
+        """Wait for polling interval or immediate shutdown."""
 
         try:
             await asyncio.wait_for(
@@ -106,11 +125,94 @@ class EventPublisherWorker:
         except asyncio.TimeoutError:
             pass
 
+    def _build_publishers(self) -> list[DomainPublisher]:
+        """Create and validate every publisher before starting any task."""
+
+        publishers: list[DomainPublisher] = []
+        publisher_ids: set[int] = set()
+
+        for worker_index in range(self._settings.publisher_workers):
+            worker_id = f"{self._worker_group_id}-{worker_index}"
+
+            publisher = self._publisher_factory(worker_id)
+
+            if not isinstance(publisher, DomainPublisher):
+                raise TypeError(
+                    "publisher_factory must return DomainPublisher"
+                )
+
+            publisher_identity = id(publisher)
+
+            if publisher_identity in publisher_ids:
+                raise ValueError(
+                    "publisher_factory must return a fresh "
+                    "DomainPublisher for every worker"
+                )
+
+            publisher_ids.add(publisher_identity)
+            publishers.append(publisher)
+
+        return publishers
+
+    async def _drain_tasks(
+        self,
+        tasks: tuple[asyncio.Task[None], ...],
+    ) -> None:
+        """Drain workers with bounded waiting and cancellation."""
+
+        if not tasks:
+            return
+
+        _, pending = await asyncio.wait(
+            tasks,
+            timeout=self._shutdown_timeout_seconds,
+        )
+
+        if pending:
+            logger.warning(
+                "event_publisher_shutdown_timeout",
+                worker_group_id=self._worker_group_id,
+                pending_workers=len(pending),
+            )
+
+            for task in pending:
+                task.cancel()
+
+            _, still_pending = await asyncio.wait(
+                pending,
+                timeout=min(1.0, self._shutdown_timeout_seconds),
+            )
+
+            if still_pending:
+                logger.critical(
+                    "event_publisher_tasks_not_stopped",
+                    worker_group_id=self._worker_group_id,
+                    pending_workers=len(still_pending),
+                )
+
+        for task in tasks:
+            if not task.done() or task.cancelled():
+                continue
+
+            try:
+                error = task.exception()
+            except asyncio.CancelledError:
+                continue
+
+            if error is not None:
+                logger.error(
+                    "event_publisher_task_failed_during_shutdown",
+                    worker_group_id=self._worker_group_id,
+                    error=str(error),
+                )
+
     async def run_forever(self) -> None:
-        """Start all publisher workers and wait for graceful shutdown."""
+        """Start the publisher group and supervise its task lifecycle."""
 
         if self._running:
-            raise RuntimeError("EventPublisherWorker is already running")
+            raise RuntimeError(
+                "EventPublisherWorker is already running"
+            )
 
         self._running = True
         self._stop_event.clear()
@@ -123,39 +225,49 @@ class EventPublisherWorker:
         )
 
         try:
-            for worker_index in range(self._settings.publisher_workers):
-                worker_id = f"{self._worker_group_id}-{worker_index}"
+            # Build all publishers before starting concurrent tasks.
+            publishers = self._build_publishers()
 
-                publisher = self._publisher_factory(worker_id)
-
-                if not isinstance(publisher, DomainPublisher):
-                    raise TypeError(
-                        "publisher_factory must return DomainPublisher"
-                    )
-
-                task = asyncio.create_task(
+            self._tasks = [
+                asyncio.create_task(
                     self._worker_loop(
                         worker_index=worker_index,
                         publisher=publisher,
                     ),
-                    name=f"event-publisher-{worker_id}",
+                    name=(
+                        f"event-publisher-"
+                        f"{self._worker_group_id}-{worker_index}"
+                    ),
                 )
-                self._tasks.append(task)
+                for worker_index, publisher in enumerate(publishers)
+            ]
 
             await asyncio.gather(*self._tasks)
 
-        finally:
-            self._stop_event.set()
-            self._running = False
-            self._tasks.clear()
+            if not self._stop_event.is_set():
+                raise RuntimeError(
+                    "Publisher group exited unexpectedly"
+                )
 
-            logger.info(
-                "event_publisher_group_stopped",
-                worker_group_id=self._worker_group_id,
-            )
+        finally:
+            # This method owns task shutdown and cleanup.
+            self._stop_event.set()
+
+            tasks = tuple(self._tasks)
+
+            try:
+                await self._drain_tasks(tasks)
+            finally:
+                self._tasks.clear()
+                self._running = False
+
+                logger.info(
+                    "event_publisher_group_stopped",
+                    worker_group_id=self._worker_group_id,
+                )
 
     async def stop(self) -> None:
-        """Request shutdown and wait for workers within a bounded timeout."""
+        """Signal graceful shutdown; runtime supervises task completion."""
 
         if not self._running:
             return
@@ -163,31 +275,6 @@ class EventPublisherWorker:
         logger.info(
             "event_publisher_shutdown_requested",
             worker_group_id=self._worker_group_id,
-            timeout_seconds=self._shutdown_timeout_seconds,
         )
 
         self._stop_event.set()
-
-        tasks = list(self._tasks)
-
-        if not tasks:
-            return
-
-        try:
-            await asyncio.wait_for(
-                asyncio.gather(*tasks, return_exceptions=True),
-                timeout=self._shutdown_timeout_seconds,
-            )
-
-        except asyncio.TimeoutError:
-            logger.warning(
-                "event_publisher_shutdown_timeout",
-                worker_group_id=self._worker_group_id,
-                timeout_seconds=self._shutdown_timeout_seconds,
-            )
-
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-
-            await asyncio.gather(*tasks, return_exceptions=True)
